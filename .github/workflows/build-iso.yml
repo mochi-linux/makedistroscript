@@ -1,0 +1,344 @@
+name: Build MochiLinux Bootable ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Build script to run"
+        required: true
+        default: "buildrootfs_mochilinux_updated.sh"
+        type: choice
+        options:
+          - buildrootfs_mochilinux_updated.sh
+          - buildrootfs_mochilinux.sh
+          - buildrootfs.sh
+      arch:
+        description: "Target CPU architecture (x86_64 = 64-bit, i686 = 32-bit x86)"
+        required: true
+        default: "x86_64"
+        type: choice
+        options:
+          - x86_64
+          - i686
+      iso_name:
+        description: "Custom ISO base filename (without .iso, optional)"
+        required: false
+        default: ""
+        type: string
+      gnu_mirror:
+        description: "Primary GNU mirror URL"
+        required: false
+        default: "https://ftpmirror.gnu.org/gnu"
+        type: string
+      enable_lto:
+        description: "Enable LTO in GCC Stage 2 (0=faster, 1=enable)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+      build_kernel:
+        description: "Rebuild Linux kernel from source (0=auto, 1=always compile)"
+        required: false
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+      install_firmware:
+        description: "Include linux-firmware (1=yes, 0=skip)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
+      firmware_version:
+        description: "linux-firmware release tag (YYYYMMDD)"
+        required: false
+        default: "20261019"
+        type: string
+      firmware_compress:
+        description: "linux-firmware compression (none=universal, zstd/xz=requires kernel FW_LOADER_COMPRESS)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - "none"
+          - "zstd"
+          - "xz"
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Syntax check all build scripts and compile-check mochi-desktop
+        run: |
+          bash -n buildrootfs.sh
+          bash -n buildrootfs_mochilinux.sh
+          bash -n buildrootfs_mochilinux_updated.sh
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -Idesktop -o /tmp/mochi-desktop-check desktop/mochi-desktop.c -lm
+          rm -f /tmp/mochi-desktop-check
+
+      - name: Install build, ISO, and QEMU smoke-test dependencies
+        run: |
+          sudo apt-get update -y
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ make cmake aria2 wget texinfo \
+            python3 bison flex gawk bc \
+            libmpc-dev libmpfr-dev libgmp-dev libisl-dev \
+            xz-utils zstd lzip rsync git ccache \
+            patch help2man autoconf automake libtool diffutils file \
+            cpio pigz xorriso mtools grub-pc-bin grub-efi-amd64-bin grub-efi-ia32-bin grub-common \
+            ncurses-bin util-linux libelf-dev libssl-dev parallel rdfind qemu-system-x86 \
+            glslang-tools libegl-dev libgles-dev
+
+      - name: Validate GLSL shaders (glslangValidator) and compile-check mochi-glsl-host
+        run: |
+          glslangValidator -S vert desktop/shaders/quad.vert.glsl
+          glslangValidator -S frag desktop/shaders/wallpaper.frag.glsl
+          glslangValidator -S frag desktop/shaders/kawase_blur.frag.glsl
+          glslangValidator -S frag desktop/shaders/liquid_glass.frag.glsl
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -o /tmp/mochi-glsl-host-check desktop/mochi-glsl-host.c -lEGL -lGLESv2 -lm
+          rm -f /tmp/mochi-glsl-host-check
+
+      - name: Restore downloaded source tarballs cache
+        id: cache-distfiles
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ github.workspace }}/work/cache/distfiles
+            ${{ github.workspace }}/work/downloads
+            ${{ github.workspace }}/work/download
+          key: distfiles-${{ inputs.script }}-${{ hashFiles(inputs.script) }}
+          restore-keys: |
+            distfiles-${{ inputs.script }}-
+            distfiles-
+
+      - name: Restore ccache
+        id: cache-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/work/cache/ccache
+          key: ccache-${{ inputs.script }}-${{ inputs.arch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.script }}-${{ inputs.arch }}-
+            ccache-${{ inputs.script }}-
+            ccache-
+
+      - name: Run build script and generate ISO
+        env:
+          PROJECT_DIR: ${{ github.workspace }}/work
+          NONINTERACTIVE: "1"
+          SKIP_DEPS: "1"
+          SKIP_TOOLCHAIN_TARBALL: "1"
+          GNU_MIRROR: ${{ inputs.gnu_mirror }}
+          ENABLE_LTO: ${{ inputs.enable_lto }}
+          BUILD_KERNEL: ${{ inputs.build_kernel }}
+          INSTALL_FIRMWARE: ${{ inputs.install_firmware }}
+          VER_LINUX_FIRMWARE: ${{ inputs.firmware_version }}
+          FIRMWARE_COMPRESS: ${{ inputs.firmware_compress }}
+          BUILD_ISO: "1"
+          ISO_NAME: ${{ inputs.iso_name }}
+          ISO_OUT_DIR: ${{ github.workspace }}/iso-out
+        run: |
+          mkdir -p "${ISO_OUT_DIR}"
+          VENDOR="mochilinux"
+          [[ "${{ inputs.script }}" == "buildrootfs.sh" ]] && VENDOR="mochios"
+          export TARGET="${{ inputs.arch }}-${VENDOR}-linux-gnu"
+          echo "Building TARGET=${TARGET}"
+          bash "${{ inputs.script }}"
+
+      - name: Verify ISO boot catalog and QEMU headless boot smoke test
+        run: |
+          ISO_FILE="$(find "${{ github.workspace }}/iso-out" -maxdepth 1 -name '*.iso' | head -n 1)"
+          test -n "${ISO_FILE}"
+          ls -lh "${ISO_FILE}"
+          xorriso -indev "${ISO_FILE}" -report_el_torito plain
+          if [[ "${{ inputs.install_firmware }}" == "1" ]]; then
+            xorriso -indev "${ISO_FILE}" -ls /System/Library/Kernel/Firmware | head -n 20
+            xorriso -indev "${ISO_FILE}" -lsl /System/Library/Arch/Standard/firmware
+          fi
+          xorriso -indev "${ISO_FILE}" -ls /System/Library/Fonts
+          xorriso -indev "${ISO_FILE}" -lsl /usr/share/fonts/truetype/mochios
+          xorriso -indev "${ISO_FILE}" -ls /System/Library/Shaders
+          xorriso -indev "${ISO_FILE}" -lsl /usr/share/mochi-desktop/shaders
+
+          QEMU_BIN="qemu-system-x86_64"
+          [[ "${{ inputs.arch }}" == "i686" ]] && QEMU_BIN="qemu-system-i386"
+          echo "=== ${QEMU_BIN} headless framebuffer + serial boot smoke test ==="
+          rm -f /tmp/qemu-mon.sock /tmp/desktop.ppm
+          "${QEMU_BIN}" \
+            -m 1024M \
+            -smp 2 \
+            -cdrom "${ISO_FILE}" \
+            -boot d \
+            -vga std \
+            -display none \
+            -no-reboot \
+            -serial "file:${{ github.workspace }}/iso-out/qemu-boot.log" \
+            -monitor unix:/tmp/qemu-mon.sock,server,nowait &
+          QPID=$!
+
+          # Wait up to 35s for MOCHI_DESKTOP_READY (or boot completion)
+          for _ in $(seq 1 35); do
+            if grep -q "MOCHI_DESKTOP_READY" "${{ github.workspace }}/iso-out/qemu-boot.log" 2>/dev/null; then
+              sleep 3
+              break
+            fi
+            sleep 1
+          done
+
+          # Capture framebuffer screenshot via QEMU monitor and convert PPM -> PNG
+          python3 - << 'PYEOF'
+          import socket, time, struct, zlib, pathlib
+          sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          try:
+              sock.connect("/tmp/qemu-mon.sock")
+              sock.settimeout(2.0)
+              try: sock.recv(4096)
+              except Exception: pass
+              sock.sendall(b"screendump /tmp/desktop.ppm\n")
+              time.sleep(1.5)
+              sock.sendall(b"quit\n")
+              time.sleep(0.5)
+          except Exception as e:
+              print("monitor err:", e)
+          finally:
+              sock.close()
+
+          ppm_path = pathlib.Path("/tmp/desktop.ppm")
+          if ppm_path.exists():
+              raw = ppm_path.read_bytes()
+              # Parse P6 header
+              idx = 0
+              tokens = []
+              while len(tokens) < 4:
+                  while raw[idx] in b" \t\r\n": idx += 1
+                  if raw[idx] == ord("#"):
+                      while raw[idx] != ord("\n"): idx += 1
+                      continue
+                  start = idx
+                  while raw[idx] not in b" \t\r\n": idx += 1
+                  tokens.append(raw[start:idx].decode())
+              idx += 1
+              w, h = int(tokens[1]), int(tokens[2])
+              pixels = raw[idx:idx + w * h * 3]
+              # Encode RGB PNG (stdlib only)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              scanlines = b"".join(b"\x00" + pixels[y*w*3:(y+1)*w*3] for y in range(h))
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(scanlines, 6)) + chunk(b"IEND", b"")
+              out_png = pathlib.Path("${{ github.workspace }}/iso-out/desktop-screenshot.png")
+              out_png.write_bytes(png)
+              # Verify real RGB desktop rendered (not monochrome VGA text mode)
+              sample_colors = {pixels[i:i+3] for i in range(0, len(pixels), max(3, (w * h // 8000) * 3))}
+              print(f"Captured framebuffer screenshot: {out_png} ({w}x{h}, {len(png)} bytes, {len(sample_colors)} sampled colors)")
+              if w < 800 or h < 600 or len(sample_colors) < 64:
+                  raise SystemExit(f"ERROR: Framebuffer screenshot looks like text mode ({w}x{h}, {len(sample_colors)} colors)!")
+          else:
+              raise SystemExit("ERROR: QEMU screendump /tmp/desktop.ppm was not created!")
+          PYEOF
+
+          kill "${QPID}" 2>/dev/null || true
+          wait "${QPID}" 2>/dev/null || true
+
+          tail -n 60 "${{ github.workspace }}/iso-out/qemu-boot.log" || true
+          if grep -q "Kernel panic" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+            echo "ERROR: Kernel panic detected during QEMU ISO boot smoke test!" >&2
+            exit 1
+          fi
+          if grep -q "Virtual frame buffer device" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+            echo "ERROR: Kernel bound dummy vfb (Virtual frame buffer) instead of real VESA/GOP framebuffer!" >&2
+            exit 1
+          fi
+          if ! grep -q "Live Environment Ready" "${{ github.workspace }}/iso-out/qemu-boot.log"; then
+            echo "ERROR: /init banner ('Live Environment Ready') not seen in QEMU boot log!" >&2
+            exit 1
+          fi
+          CLEAN_LOG="$(sed -r 's/\x1B\[[0-9;?]*[ -/]*[@-~]//g' "${{ github.workspace }}/iso-out/qemu-boot.log")"
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "OS:" || ! printf '%s\n' "${CLEAN_LOG}" | grep -q "CPU:"; then
+            echo "ERROR: fastfetch live output ('OS:' / 'CPU:') not seen in QEMU boot log!" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -Eq "MOCHI_DESKTOP_READY ([1-9][0-9]{3}|[89][0-9]{2})x[0-9]{3,}@"; then
+            echo "ERROR: mochi-desktop did not report real high-res MOCHI_DESKTOP_READY on hardware framebuffer!" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "font=Inter Variable"; then
+            echo "ERROR: mochi-desktop did not load TrueType system font (expected font=Inter Variable)!" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${CLEAN_LOG}" | grep -q "shader=liquid_glass.frag.glsl"; then
+            echo "ERROR: mochi-desktop did not load /System/Library/Shaders/liquid_glass.frag.glsl!" >&2
+            exit 1
+          fi
+          echo "${QEMU_BIN} live boot + fastfetch + mochi-desktop framebuffer smoke test PASSED ✓"
+
+      - name: Copy timing summary into artifact output
+        if: always()
+        run: |
+          find "${{ github.workspace }}/work/.stamps" -name 'timings.log' -exec cp {} "${{ github.workspace }}/iso-out/timings.log" \; || true
+          cat "${{ github.workspace }}/iso-out/timings.log" 2>/dev/null || true
+
+      - name: Upload failure logs (if failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs-${{ inputs.arch }}
+          path: |
+            ${{ github.workspace }}/work/build/**/*.log
+            ${{ github.workspace }}/iso-out/
+          retention-days: 3
+
+      - name: Save distfiles cache
+        if: always() && steps.cache-distfiles.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ github.workspace }}/work/cache/distfiles
+            ${{ github.workspace }}/work/downloads
+            ${{ github.workspace }}/work/download
+          key: distfiles-${{ inputs.script }}-${{ hashFiles(inputs.script) }}
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/work/cache/ccache
+          key: ccache-${{ inputs.script }}-${{ inputs.arch }}-${{ github.run_id }}
+
+      - name: Upload desktop screenshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochi-desktop-screenshot-${{ inputs.arch }}
+          path: |
+            ${{ github.workspace }}/iso-out/desktop-screenshot.png
+            ${{ github.workspace }}/iso-out/timings.log
+            ${{ github.workspace }}/iso-out/qemu-boot.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochilinux-iso-${{ inputs.arch }}
+          path: |
+            ${{ github.workspace }}/iso-out/*.iso
+            ${{ github.workspace }}/iso-out/timings.log
+            ${{ github.workspace }}/iso-out/qemu-boot.log
+            ${{ github.workspace }}/iso-out/desktop-screenshot.png
+          retention-days: 14
